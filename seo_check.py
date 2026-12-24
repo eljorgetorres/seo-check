@@ -131,7 +131,10 @@ class PageParser(HTMLParser):
 
 def sitemap_urls(site: str) -> list[str]:
     base = site.rstrip("/")
-    status, _, body = fetch(base + "/sitemap.xml")
+    try:
+        status, _, body = fetch(base + "/sitemap.xml")
+    except urllib.error.HTTPError:
+        return [site]
     if status != 200:
         return [site]
     root = ElementTree.fromstring(body)
