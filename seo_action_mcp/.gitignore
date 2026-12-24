@@ -1,0 +1,13 @@
+.env*
+*.env
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+output/
+html/
+dist/
+*.log
+*.jsonl
+audit*.json

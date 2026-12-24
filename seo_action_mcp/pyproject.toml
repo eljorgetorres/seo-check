@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "read-only-seo-action-mcp"
+version = "0.1.0"
+description = "Reusable read-only SEO analysis MCP server"
+requires-python = ">=3.11"
+dependencies = ["mcp==1.12.4", "pydantic==2.11.7"]
+
+[project.scripts]
+seo-action-mcp = "seo_action_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/seo_action_mcp"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"data/strategy_rules.json" = "seo_action_mcp/data/strategy_rules.json"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
