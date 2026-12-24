@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import html
 import json
 import os
 import re
 import socket
 import stat as stat_module
 import time
+import unicodedata
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, timedelta, timezone
 from email.message import Message
@@ -93,6 +95,53 @@ def _redact_encoded_token(match: re.Match) -> str:
     return token
 
 
+TEXT_PRIVATE_SEGMENTS = frozenset({"admin", "login", "preview", "draft", "wp-admin", "wp-login.php"})
+TEXT_TOKEN_RE = re.compile(r"\S+")
+# Slash look-alikes that NFKC does not fold to "/" (division slash, fraction slash, big solidus).
+_SLASH_LOOKALIKES = str.maketrans({"\\": "/", "∕": "/", "⁄": "/", "⧸": "/"})
+_SEGMENT_END_RE = re.compile(r"[?#;]")
+_TRAILING_PUNCT_RE = re.compile(r"[^0-9a-z]+$")
+
+
+def _normalize_token(token: str) -> str | None:
+    """Fold a text token the way a server might read it as a path.
+
+    Percent-decoding, HTML character references, NFKC (fullwidth letters and
+    slashes) and backslashes are applied together until stable. Returns None
+    if the token has not settled within the decode bound.
+    """
+    value = token
+    for _ in range(MAX_PERCENT_DECODE_ROUNDS):
+        folded = unicodedata.normalize("NFKC", html.unescape(unquote(value)))
+        folded = "".join(ch for ch in folded if ch.isprintable()).translate(_SLASH_LOOKALIKES)
+        if folded == value:
+            return value.lower()
+        value = folded
+    return None
+
+
+def _has_private_segment(normalized: str) -> bool:
+    # Only text after a "/" is a path segment, so plain words never match.
+    for segment in normalized.split("/")[1:]:
+        segment = _SEGMENT_END_RE.split(segment, 1)[0]  # query, fragment, path parameters
+        segment = _TRAILING_PUNCT_RE.sub("", segment)  # "/admin.", "/admin)", "/admin+"
+        if segment in TEXT_PRIVATE_SEGMENTS:
+            return True
+    return False
+
+
+def _redact_private_token(match: re.Match) -> str:
+    token = match.group(0)
+    normalized = _normalize_token(token)
+    if normalized is None:
+        return "[redacted encoded text]"
+    if normalized != token.lower() and "@" in normalized and EMAIL_RE.search(normalized):
+        return "[redacted email]"  # owner&#64;example.com, fullwidth at sign, ...
+    if _has_private_segment(normalized):
+        return "[redacted non-public path]"
+    return token
+
+
 def clean(value: Any, limit: int = 2000) -> str:
     text = str(value)
     text = "".join(ch for ch in text if ch.isprintable())
@@ -102,6 +151,10 @@ def clean(value: Any, limit: int = 2000) -> str:
         # repeated decoding; a token that decodes to one is redacted as a whole.
         text = PERCENT_TOKEN_RE.sub(_redact_encoded_token, text)
     text = PRIVATE_PATH_RE.sub("[redacted non-public path]", text)
+    # Backstop for forms the regex above does not see (/admin., see/admin, //admin,
+    # &#47;admin, \\admin, fullwidth ／admin, /wp-admin, ...): every remaining token
+    # is normalized like a URL path and redacted whole if a segment is private.
+    text = TEXT_TOKEN_RE.sub(_redact_private_token, text)
     return text[:limit]
 
 
