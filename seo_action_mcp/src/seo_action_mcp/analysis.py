@@ -262,7 +262,7 @@ def sensitive_path_kind(value: str, extra_segments: list[str] | None = None) -> 
         if decoded == path:
             break
         path = decoded
-    segments = [segment.lower().split(";", 1)[0].rstrip(". ").strip() for segment in path.replace("\\", "/").split("/") if segment]
+    segments = [segment.lower().split(";", 1)[0].strip().rstrip(". ") for segment in path.replace("\\", "/").split("/") if segment]
     if "admin" in segments:
         return "admin"
     if "preview" in segments:
