@@ -11,48 +11,142 @@ Only public pages are fetched. No credentials, analytics APIs, or databases.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
+import posixpath
+import socket
 import sys
 import urllib.error
 import urllib.request
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlparse
+from urllib.parse import unquote, urlparse
 from xml.etree import ElementTree
 
 USER_AGENT = "seo-check/1.0"
 TIMEOUT = 15
 MAX_BYTES = 2_000_000
 MAX_REDIRECTS = 5
-SKIP_PATH_PARTS = ("/admin", "/login", "/preview", "/draft")
+MAX_URLS = 5000
+MAX_CHILD_SITEMAPS = 100
+SKIP_SEGMENTS = {"admin", "login", "preview", "draft"}
+ALLOW_PRIVATE = False
+
+
+class SkipURL(Exception):
+    pass
 
 
 class LimitedRedirects(urllib.request.HTTPRedirectHandler):
-    def __init__(self, limit: int) -> None:
+    def __init__(self, limit: int, allowed_hosts: set[str]) -> None:
         self.limit = limit
         self.count = 0
+        self.allowed_hosts = allowed_hosts
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         self.count += 1
         if self.count > self.limit:
             raise urllib.error.HTTPError(newurl, code, "too many redirects", headers, fp)
-        parsed = urlparse(newurl)
-        if parsed.scheme not in ("http", "https"):
-            raise urllib.error.HTTPError(newurl, code, "redirect scheme not allowed", headers, fp)
+        check_url(newurl, self.allowed_hosts)
+        if skipped(newurl):
+            raise SkipURL("redirect target is a skipped path")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def fetch(url: str) -> tuple[int, str, str]:
+def host_key(host: str) -> str:
+    host = (host or "").lower().rstrip(".")
+    if host.startswith("www."):
+        return host[4:]
+    return host
+
+
+def allowed_hosts_for(site: str) -> set[str]:
+    host = urlparse(site).hostname or ""
+    key = host_key(host)
+    return {key} if key else set()
+
+
+def decode_path(path: str) -> str:
+    current = path or "/"
+    while True:
+        nxt = unquote(current)
+        if nxt == current:
+            break
+        current = nxt
+    current = current.replace("\\", "/")
+    normalized = posixpath.normpath(current)
+    if not normalized.startswith("/"):
+        normalized = "/" + normalized
+    return normalized.lower()
+
+
+def skipped(url: str) -> bool:
+    path = decode_path(urlparse(url).path)
+    segments = [seg for seg in path.split("/") if seg]
+    return any(seg in SKIP_SEGMENTS for seg in segments)
+
+
+def is_public_address(ip: ipaddress._BaseAddress) -> bool:
+    return not (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def check_url(url: str, allowed_hosts: set[str]) -> None:
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
-        raise ValueError(f"scheme not allowed: {url}")
-    opener = urllib.request.build_opener(LimitedRedirects(MAX_REDIRECTS))
+        raise ValueError("scheme not allowed")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URLs with a username or password are not allowed")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("URL has no host")
+    if host_key(host) not in allowed_hosts:
+        raise ValueError("host is not the site being checked")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"could not resolve host: {exc}") from exc
+    if ALLOW_PRIVATE:
+        return
+    literal = True
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        literal = False
+    benchmark = ipaddress.ip_network("198.18.0.0/15")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if is_public_address(ip):
+            continue
+        # Some networks resolve public names through a proxy into 198.18.0.0/15.
+        # Allow that only for hostnames, never for a literal address.
+        if not literal and ip.version == 4 and ip in benchmark:
+            continue
+        raise ValueError("host resolves to a non-public address")
+
+
+def fetch(url: str, allowed_hosts: set[str]) -> tuple[int, str, str, bool]:
+    check_url(url, allowed_hosts)
+    if skipped(url):
+        raise SkipURL("skipped path")
+    opener = urllib.request.build_opener(LimitedRedirects(MAX_REDIRECTS, allowed_hosts))
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with opener.open(req, timeout=TIMEOUT) as resp:
+        final = resp.geturl()
+        check_url(final, allowed_hosts)
+        if skipped(final):
+            raise SkipURL("final URL is a skipped path")
         raw = resp.read(MAX_BYTES + 1)
-        if len(raw) > MAX_BYTES:
+        truncated = len(raw) > MAX_BYTES
+        if truncated:
             raw = raw[:MAX_BYTES]
         charset = resp.headers.get_content_charset() or "utf-8"
-        return resp.status, resp.geturl(), raw.decode(charset, "replace")
+        return resp.status, final, raw.decode(charset, "replace"), truncated
 
 
 class PageParser(HTMLParser):
@@ -129,10 +223,10 @@ class PageParser(HTMLParser):
             self.jsonld_buf.append(data)
 
 
-def sitemap_urls(site: str) -> list[str]:
+def sitemap_urls(site: str, allowed_hosts: set[str]) -> list[str]:
     base = site.rstrip("/")
     try:
-        status, _, body = fetch(base + "/sitemap.xml")
+        status, _, body, _ = fetch(base + "/sitemap.xml", allowed_hosts)
     except urllib.error.HTTPError:
         return [site]
     if status != 200:
@@ -145,9 +239,9 @@ def sitemap_urls(site: str) -> list[str]:
     # sitemap index
     if root.tag.endswith("sitemapindex"):
         found: list[str] = []
-        for loc in locs:
+        for loc in locs[:MAX_CHILD_SITEMAPS]:
             try:
-                _, _, child = fetch(loc)
+                _, _, child, _ = fetch(loc, allowed_hosts)
                 child_root = ElementTree.fromstring(child)
                 found.extend(
                     el.text.strip()
@@ -157,16 +251,15 @@ def sitemap_urls(site: str) -> list[str]:
             except Exception:
                 continue
         locs = found
-    return locs or [site]
+    return (locs or [site])[:MAX_URLS]
 
 
-def skipped(url: str) -> bool:
-    path = urlparse(url).path.lower()
-    return any(part in path for part in SKIP_PATH_PARTS)
+def clean(value: str) -> str:
+    return "".join(ch for ch in value if ch.isprintable())
 
 
-def audit(url: str) -> dict:
-    status, final, html = fetch(url)
+def audit(url: str, allowed_hosts: set[str]) -> dict:
+    status, final, html, truncated = fetch(url, allowed_hosts)
     p = PageParser()
     p.feed(html)
     ld_errors = []
@@ -177,7 +270,7 @@ def audit(url: str) -> dict:
         except json.JSONDecodeError as exc:
             ld_errors.append(str(exc))
             continue
-        ld_types.extend(collect_types(data))
+        ld_types.extend(clean(t) for t in collect_types(data))
     title = " ".join("".join(p.title_parts).split()) or None
     problems = []
     if status != 200:
@@ -198,6 +291,8 @@ def audit(url: str) -> dict:
         problems.append("invalid JSON-LD")
     if p.images_missing_alt:
         problems.append(f"{p.images_missing_alt} images missing alt")
+    if truncated:
+        problems.append("response truncated at size cap")
     return {
         "url": url,
         "final": final,
@@ -237,7 +332,14 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Check public SEO signals for every sitemap URL.")
     ap.add_argument("sites", nargs="*", help="Site origins, e.g. https://example.com/")
     ap.add_argument("--config", help="JSON file with a sites array")
+    ap.add_argument(
+        "--allow-private",
+        action="store_true",
+        help="Allow fetching loopback, private, and link-local addresses",
+    )
     args = ap.parse_args()
+    global ALLOW_PRIVATE
+    ALLOW_PRIVATE = args.allow_private
     sites = list(args.sites)
     if args.config:
         with open(args.config, encoding="utf-8") as fh:
@@ -248,19 +350,27 @@ def main() -> int:
     issues = 0
     for site in sites:
         print(f"# {site}")
+        allowed = allowed_hosts_for(site)
         try:
-            urls = sitemap_urls(site)
+            check_url(site, allowed)
+            urls = sitemap_urls(site, allowed)
         except Exception as exc:
             print(f"  sitemap error: {exc}")
             issues += 1
             continue
         seen = set()
         for url in urls:
-            if url in seen or skipped(url):
+            if url in seen:
                 continue
             seen.add(url)
+            if skipped(url):
+                print(f"  {url} | skipped")
+                continue
             try:
-                row = audit(url)
+                row = audit(url, allowed)
+            except SkipURL:
+                print(f"  {url} | skipped")
+                continue
             except Exception as exc:
                 print(f"  {url} | error: {exc}")
                 issues += 1
