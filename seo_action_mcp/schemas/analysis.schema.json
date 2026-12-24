@@ -1,0 +1,136 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SEO Action Analysis",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "integrity",
+    "site",
+    "generated_at",
+    "site_status",
+    "inputs",
+    "options",
+    "search_console",
+    "indexing",
+    "pages",
+    "demand_signals",
+    "unavailable",
+    "notes",
+    "limits"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^1\\.[0-9]+$"
+    },
+    "integrity": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "site": {
+      "type": "string",
+      "format": "uri"
+    },
+    "site_status": {
+      "enum": [
+        "reachable",
+        "blocked"
+      ],
+      "description": "blocked = the site could not be reached; never reported as healthy or zero issues."
+    },
+    "site_status_reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "inputs": {
+      "type": "object"
+    },
+    "options": {
+      "type": "object"
+    },
+    "search_console": {
+      "type": "object",
+      "required": [
+        "status",
+        "reasons",
+        "current_period",
+        "previous_period"
+      ],
+      "properties": {
+        "status": {
+          "enum": [
+            "available",
+            "unavailable",
+            "partial"
+          ]
+        },
+        "generative_ai": {
+          "type": "object",
+          "properties": {
+            "position": {
+              "type": "null"
+            },
+            "queries": {
+              "type": "null"
+            }
+          }
+        },
+        "dates_used": {
+          "type": "object",
+          "required": [
+            "current_period",
+            "previous_period",
+            "timezone"
+          ]
+        }
+      }
+    },
+    "indexing": {
+      "type": "object"
+    },
+    "pages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "url",
+          "status",
+          "errors",
+          "truncated"
+        ]
+      }
+    },
+    "demand_signals": {
+      "type": "object"
+    },
+    "unavailable": {
+      "type": "array"
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "limits": {
+      "type": "object"
+    },
+    "heuristics": {
+      "type": "object",
+      "description": "Heuristic findings, each labeled 'heuristic: ...'."
+    },
+    "checks_not_done": {
+      "type": "array"
+    },
+    "search_console_page_join": {
+      "type": "object"
+    }
+  },
+  "additionalProperties": true
+}
