@@ -75,6 +75,10 @@ class WhitespacePaddedSegmentTests(unittest.TestCase):
         self.assertIsNone(sensitive_path_kind("https://example.com/%20about"))
         self.assertIsNone(sensitive_path_kind("https://example.com/%20administrator"))
 
+    def test_sensitive_path_kind_strips_whitespace_around_trailing_dots(self):
+        self.assertEqual(sensitive_path_kind("/%09admin.%09"), "admin")
+        self.assertEqual(sensitive_path_kind("/admin.%09"), "admin")
+
 
 # Written with "~" for "@" so the repository scan test never sees a literal address.
 REPRESENTATIVE_EMAIL_INPUTS = [s.replace("~", "@") for s in [
