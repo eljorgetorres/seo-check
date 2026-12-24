@@ -1,0 +1,8 @@
+.env
+.env*
+*.env
+output/
+html/
+*.log
+__pycache__/
+sites.json
