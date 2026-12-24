@@ -45,7 +45,14 @@ MAX_PAGE_QUERIES = 500
 TOOL_BUDGET_SECONDS = 45
 SEARCH_CRAWLERS = ("Googlebot", "Bingbot", "OAI-SearchBot", "Claude-SearchBot", "PerplexityBot", "Applebot")
 TRAINING_CRAWLERS = ("GPTBot", "ClaudeBot", "Google-Extended")
+# Reference email pattern. Do not call .search()/.sub() on untrusted text: trying it at
+# every start position is quadratic on long runs such as "%25%25...". Use
+# redact_emails() / contains_email(), which produce exactly the same matches in linear time.
 EMAIL_RE = re.compile(r"(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b")
+# A maximal run of EMAIL_RE local-part characters directly followed by "@". The lookbehind
+# and possessive quantifier make each run be scanned once.
+_EMAIL_LOCAL_RUN_RE = re.compile(r"(?i)(?<![a-z0-9._%+-])[a-z0-9._%+-]++(?=@)")
+_WORD_BOUNDARY_RE = re.compile(r"\b")
 URL_RE = re.compile(r"(?i)\bhttps?://[^\s<>\"']+")
 PRIVATE_PATH_RE = re.compile(
     r"(?i)(?:^|(?<=[\s\"'=(:]))((?:https?://[^\s\"'/]+)?/(?:[^/\s?#\"']+/)*"
@@ -65,8 +72,46 @@ def pacific_today() -> date:
         return (datetime.now(timezone.utc) - timedelta(hours=8)).date()
 
 
+def _email_matches(text: str):
+    """Yield the same non-overlapping matches as EMAIL_RE.finditer(text), in linear time.
+
+    An EMAIL_RE match has to contain an "@", and its local part is a stretch of the
+    local-part run right before that "@". Whether the part after "@" matches doesn't
+    depend on where the local part starts. So for each "@" the leftmost possible start
+    is the first word boundary in its run (at or after the previous match's end), and
+    a single anchored EMAIL_RE.match() there gives the same result search() would.
+    """
+    pos = 0
+    for run in _EMAIL_LOCAL_RUN_RE.finditer(text):
+        at = run.end()
+        start = max(run.start(), pos)
+        while start < at and not _WORD_BOUNDARY_RE.match(text, start):
+            start += 1
+        if start >= at:
+            continue
+        match = EMAIL_RE.match(text, start)
+        if match:
+            yield match
+            pos = match.end()
+
+
+def redact_emails(text: str, replacement: str = "[redacted email]") -> str:
+    """Equivalent to EMAIL_RE.sub(replacement, text) without quadratic backtracking."""
+    parts, pos = [], 0
+    for match in _email_matches(text):
+        parts.append(text[pos : match.start()])
+        parts.append(replacement)
+        pos = match.end()
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
+def contains_email(text: str) -> bool:
+    """Equivalent to bool(EMAIL_RE.search(text)) without quadratic backtracking."""
+    return next(_email_matches(text), None) is not None
+
+
 MAX_PERCENT_DECODE_ROUNDS = 16  # same bound as safety.decoded_path / sensitive_path_kind
-PERCENT_TOKEN_RE = re.compile(r"\S*%\S*")
 
 
 def _fully_unquote(value: str) -> str | None:
@@ -81,13 +126,15 @@ def _fully_unquote(value: str) -> str | None:
 
 def _redact_encoded_token(match: re.Match) -> str:
     token = match.group(0)
+    if "%" not in token:
+        return token
     decoded = _fully_unquote(token)
     if decoded is None:
         # Fail closed: nesting deeper than the bound is never passed through.
         return "[redacted encoded text]"
     if decoded == token:
         return token
-    if EMAIL_RE.search(decoded):
+    if contains_email(decoded):
         return "[redacted email]"
     if PRIVATE_PATH_RE.search(decoded):
         return "[redacted non-public path]"
@@ -125,6 +172,9 @@ def _has_private_segment(normalized: str) -> bool:
     for segment in normalized.split("/")[1:]:
         segment = _SEGMENT_END_RE.split(segment, 1)[0]  # query, fragment, path parameters
         segment = _TRAILING_PUNCT_RE.sub("", segment)  # "/admin.", "/admin)", "/admin+"
+        # Leading whitespace, e.g. "/%20admin" or "/%e3%80%80admin" decoded (Unicode
+        # spaces fold to " " under NFKC; str.strip() covers all Unicode whitespace).
+        segment = segment.strip()
         if segment in TEXT_PRIVATE_SEGMENTS:
             return True
     return False
@@ -135,7 +185,7 @@ def _redact_private_token(match: re.Match) -> str:
     normalized = _normalize_token(token)
     if normalized is None:
         return "[redacted encoded text]"
-    if normalized != token.lower() and "@" in normalized and EMAIL_RE.search(normalized):
+    if normalized != token.lower() and "@" in normalized and contains_email(normalized):
         return "[redacted email]"  # owner&#64;example.com, fullwidth at sign, ...
     if _has_private_segment(normalized):
         return "[redacted non-public path]"
@@ -145,11 +195,13 @@ def _redact_private_token(match: re.Match) -> str:
 def clean(value: Any, limit: int = 2000) -> str:
     text = str(value)
     text = "".join(ch for ch in text if ch.isprintable())
-    text = EMAIL_RE.sub("[redacted email]", text)
+    text = redact_emails(text)
     if "%" in text:
         # Encoded private paths (/%61dmin, %2fadmin, /%2561dmin, ...) are checked after
         # repeated decoding; a token that decodes to one is redacted as a whole.
-        text = PERCENT_TOKEN_RE.sub(_redact_encoded_token, text)
+        # (Same tokens as the former r"\S*%\S*" pattern, which was quadratic on long
+        # whitespace-free runs: every maximal non-space run that contains "%".)
+        text = TEXT_TOKEN_RE.sub(_redact_encoded_token, text)
     text = PRIVATE_PATH_RE.sub("[redacted non-public path]", text)
     # Backstop for forms the regex above does not see (/admin., see/admin, //admin,
     # &#47;admin, \\admin, fullwidth ／admin, /wp-admin, ...): every remaining token
@@ -210,7 +262,7 @@ def sensitive_path_kind(value: str, extra_segments: list[str] | None = None) -> 
         if decoded == path:
             break
         path = decoded
-    segments = [segment.lower().split(";", 1)[0].rstrip(". ") for segment in path.replace("\\", "/").split("/") if segment]
+    segments = [segment.lower().split(";", 1)[0].rstrip(". ").strip() for segment in path.replace("\\", "/").split("/") if segment]
     if "admin" in segments:
         return "admin"
     if "preview" in segments:
