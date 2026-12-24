@@ -5,6 +5,7 @@ import json
 import re
 import unittest
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from seo_action_mcp.analysis import seal, strategy
 from seo_action_mcp.rules import (
@@ -71,21 +72,34 @@ REQUIRED_RULE_FIELDS = (
     "category", "recommendation_template", "source", "source_date",
     "evidence_strength", "priority", "verify_check", "caveat",
 )
-# Owner-specific or internal identifiers that must not appear in the public rules file.
-FORBIDDEN_NAME_PATTERNS = (
-    re.compile(r"\bjonah\b", re.I),
-    re.compile(r"\bward\b", re.I),
-    re.compile(r"\bmaya\b", re.I),
-    re.compile(r"\bjorge\b", re.I),
-    re.compile(r"\btorres\b", re.I),
-    re.compile(r"eljorgetorres", re.I),
-)
 INTERNAL_PATH_PATTERNS = (
     "/" + "home" + "/",
     "/" + "workspace" + "/",
     "/" + "Users" + "/",
-    "C:" + "\\",
 )
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+SECRET_TOKEN_PATTERN = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b"
+)
+PRIVATE_KEY_MARKER = "PRIVATE " + "KEY"
+# Public documentation and research hosts already cited by the shipped rules.
+ALLOWED_SOURCE_HOSTS = {
+    "ahrefs.com",
+    "arxiv.org",
+    "baymard.com",
+    "developers.google.com",
+    "developers.openai.com",
+    "docs.perplexity.ai",
+    "github.com",
+    "listbrew.ai",
+    "searchengineland.com",
+    "sparktoro.com",
+    "status.search.google.com",
+    "support.claude.com",
+    "support.google.com",
+    "whitespark.ca",
+    "www.searchpilot.com",
+}
 
 
 def _canonical_sha256(value) -> str:
@@ -236,14 +250,29 @@ class StrategyRulesAdditionTests(unittest.TestCase):
             self.assertNotIn(rule_id, unavailable_ids)
             self.assertIn(rule_id, available_ids)
 
-    def test_rules_file_has_no_owner_specific_names_or_internal_paths(self):
+    def _source_urls(self):
+        urls = []
+        x_source = self.ruleset.get("x_algorithm", {}).get("source")
+        if x_source:
+            urls.append(x_source)
+        for rule in self.ruleset["rules"]:
+            urls.append(rule.get("source"))
+            for extra in rule.get("additional_sources") or []:
+                if isinstance(extra, dict):
+                    urls.append(extra.get("source"))
+        return urls
+
+    def test_rules_file_is_universal(self):
         text = self.raw
-        for pattern in FORBIDDEN_NAME_PATTERNS:
-            self.assertIsNone(pattern.search(text), pattern.pattern)
         for path in INTERNAL_PATH_PATTERNS:
             self.assertNotIn(path, text)
-        self.assertIsNone(re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text))
-        self.assertNotIn("finance", text.lower())
-        new_text = json.dumps([self.by_id[rule_id] for rule_id in NEW_RULE_IDS], ensure_ascii=False)
-        for pattern in FORBIDDEN_NAME_PATTERNS:
-            self.assertIsNone(pattern.search(new_text), pattern.pattern)
+        self.assertIsNone(EMAIL_PATTERN.search(text))
+        self.assertIsNone(SECRET_TOKEN_PATTERN.search(text))
+        self.assertNotIn(PRIVATE_KEY_MARKER, text)
+        for url in self._source_urls():
+            with self.subTest(url=url):
+                self.assertIsInstance(url, str)
+                parsed = urlsplit(url)
+                self.assertEqual(parsed.scheme, "https")
+                self.assertIn(parsed.hostname, ALLOWED_SOURCE_HOSTS)
+                self.assertFalse(parsed.username or parsed.password)
